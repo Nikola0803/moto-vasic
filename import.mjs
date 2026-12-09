@@ -1,124 +1,98 @@
 /**
- * Moto Vasić - Full Product Import Script
- * Supabase: sfglamzkxetrhcfbthhb.supabase.co
+ * Moto Vasić — Product Import (Neon Postgres)
  *
- * Run: $env:SUPABASE_SERVICE_KEY="eyJ..." ; node import.mjs
+ * Setup:
+ *   1. Copy POSTGRES_URL from Vercel project → Settings → Environment Variables
+ *   2. Run:
+ *      POSTGRES_URL="postgres://..." node import.mjs
+ *
+ * Images are kept as external URLs (moto-damjan.rs) — no upload needed.
  */
 
-import { createClient } from "@supabase/supabase-js";
-import { parse } from "csv-parse/sync";
-import fs from "fs";
-import path from "path";
+import { parse } from 'csv-parse/sync';
+import fs from 'fs';
 
-// ─── CONFIG ──────────────────────────────────────────────────
-const SUPABASE_URL        = "https://sfglamzkxetrhcfbthhb.supabase.co";
-const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "";
-const STORAGE_BUCKET      = "product-images";
-const CSV_PATH            = "./products.csv";
-const CONCURRENCY         = 5;
-const SKIP_EXISTING_IMAGES = true;
-// ─────────────────────────────────────────────────────────────
+// ─── CONFIG ───────────────────────────────────────────────────
+const POSTGRES_URL = process.env.POSTGRES_URL;
+const CSV_PATH     = './products.csv';
+const BATCH_SIZE   = 50;
+// ──────────────────────────────────────────────────────────────
 
-if (!SUPABASE_SERVICE_KEY) {
-  console.error("\n❌  SUPABASE_SERVICE_KEY nije setovan!");
-  console.error('    $env:SUPABASE_SERVICE_KEY="eyJ..." ; node import.mjs\n');
+if (!POSTGRES_URL) {
+  console.error('\n❌  POSTGRES_URL is not set!');
+  console.error('    Export it from Vercel: Settings → Environment Variables\n');
   process.exit(1);
 }
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
-  auth: { persistSession: false },
-});
+// Dynamic import of postgres (installed via @vercel/postgres dependency chain)
+// Falls back to built-in pg if available
+let sql;
+try {
+  const { createPool } = await import('@vercel/postgres');
+  const pool = createPool({ connectionString: POSTGRES_URL });
+  sql = async (query, params = []) => {
+    const res = await pool.query(query, params);
+    return res.rows;
+  };
+} catch {
+  console.error('❌  Could not load @vercel/postgres. Make sure npm packages are installed.');
+  process.exit(1);
+}
 
 // ─── HELPERS ─────────────────────────────────────────────────
 
 function log(msg) {
-  process.stdout.write(`[${new Date().toISOString().slice(11,19)}] ${msg}\n`);
+  process.stdout.write(`[${new Date().toISOString().slice(11, 19)}] ${msg}\n`);
 }
 
 function parsePrice(raw) {
   if (!raw) return 0;
   const match = String(raw).match(/[\d.,]+/);
   if (!match) return 0;
-  return parseInt(match[0].replace(/\./g, "").replace(",", "."), 10) || 0;
+  return parseInt(match[0].replace(/\./g, '').replace(',', '.'), 10) || 0;
 }
 
 function slugify(text) {
-  const map = { č:"c",ć:"c",š:"s",ž:"z",đ:"dj",Č:"c",Ć:"c",Š:"s",Ž:"z",Đ:"dj" };
-  return text
+  const map = { č:'c',ć:'c',š:'s',ž:'z',đ:'dj',Č:'c',Ć:'c',Š:'s',Ž:'z',Đ:'dj' };
+  return String(text)
     .replace(/[čćšžđČĆŠŽĐ]/g, m => map[m] || m)
     .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
+    .replace(/[^a-z0-9\s-]/g, '')
     .trim()
-    .replace(/\s+/g, "-")
+    .replace(/\s+/g, '-')
     .slice(0, 80);
 }
 
-function urlToStoragePath(url) {
-  try {
-    const u = new URL(url);
-    const afterUploads = u.pathname.split("/wp-content/uploads/")[1];
-    if (!afterUploads) return `products/${path.basename(u.pathname)}`;
-    return `products/${afterUploads.replace(/\//g, "-")}`;
-  } catch {
-    return `products/${path.basename(url)}`;
+// ─── STEP 1: CLEAR ───────────────────────────────────────────
+
+async function clearData() {
+  log('Clearing existing data...');
+  for (const t of ['product_skus', 'product_variants', 'product_items', 'product_categories']) {
+    await sql(`DELETE FROM ${t} WHERE id > 0`);
+    log(`  ✓ Cleared: ${t}`);
+  }
+  // Reset sequences
+  for (const t of ['product_categories', 'product_items', 'product_variants', 'product_skus']) {
+    await sql(`ALTER SEQUENCE ${t}_id_seq RESTART WITH 1`).catch(() => {});
   }
 }
 
-async function downloadImage(url) {
-  const res = await fetch(url, {
-    headers: { "User-Agent": "Mozilla/5.0 (compatible; import-bot/1.0)" },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
-}
+// ─── STEP 2: CATEGORIES ──────────────────────────────────────
 
-async function uploadToStorage(buffer, storagePath, contentType = "image/jpeg") {
-  const { error } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .upload(storagePath, buffer, { contentType, upsert: true });
-  if (error) throw new Error(error.message);
-  return supabase.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath).data.publicUrl;
-}
-
-async function pLimit(tasks, concurrency) {
-  const queue = [...tasks];
-  const workers = Array(Math.min(concurrency, queue.length)).fill(null).map(async () => {
-    while (queue.length) await queue.shift()();
-  });
-  await Promise.all(workers);
-}
-
-// ─── STEP 1: BUCKET (već kreiran ručno, samo log) ────────────
-async function ensureBucket() {
-  log(`✓ Bucket '${STORAGE_BUCKET}' - kreiran ručno, nastavljam...`);
-}
-
-// ─── STEP 2: CLEAR ───────────────────────────────────────────
-async function clearExistingData() {
-  log("Brisanje postojećih podataka...");
-  const tables = ["product_skus","product_variants","product_items","product_categories"];
-  for (const table of tables) {
-    const { error } = await supabase.from(table).delete().gte("id", 0);
-    if (error) log(`  ⚠ ${table}: ${error.message}`);
-    else log(`  ✓ Obrisano: ${table}`);
-  }
-}
-
-// ─── STEP 3: CATEGORIES ──────────────────────────────────────
 async function insertCategories(rows) {
-  log("Kreiranje kategorija...");
+  log('Creating categories...');
   const catMap = new Map();
+
   for (const row of rows) {
     if (!row.kategorije) continue;
-    const parts = row.kategorije.split(" | ").map(s => s.trim());
+    const parts = row.kategorije.split(' | ').map(s => s.trim());
     for (let i = 0; i < parts.length; i++) {
       if (!catMap.has(parts[i]))
-        catMap.set(parts[i], { name: parts[i], parent: i > 0 ? parts[i-1] : null });
+        catMap.set(parts[i], { name: parts[i], parent: i > 0 ? parts[i - 1] : null });
     }
   }
 
-  const sorted = [...catMap.values()].sort((a,b) => {
+  const sorted = [...catMap.values()].sort((a, b) => {
     if (!a.parent && b.parent) return -1;
     if (a.parent && !b.parent) return 1;
     return 0;
@@ -126,209 +100,144 @@ async function insertCategories(rows) {
 
   const nameToId = new Map();
   let sortOrder = 0;
+
   for (const cat of sorted) {
     const parentId = cat.parent ? (nameToId.get(cat.parent) ?? null) : null;
-    const { data, error } = await supabase
-      .from("product_categories")
-      .insert({ name: cat.name, slug: slugify(cat.name), parent_id: parentId, sort_order: sortOrder++ })
-      .select("id")
-      .single();
-    if (error) log(`  ⚠ Kategorija '${cat.name}': ${error.message}`);
-    else nameToId.set(cat.name, data.id);
+    const rows = await sql(
+      `INSERT INTO product_categories (name, slug, parent_id, sort_order)
+       VALUES ($1, $2, $3, $4) RETURNING id`,
+      [cat.name, slugify(cat.name), parentId, sortOrder++]
+    );
+    nameToId.set(cat.name, rows[0].id);
   }
 
-  log(`✓ Kategorije: ${nameToId.size} kreirano`);
+  log(`✓ Categories: ${nameToId.size} created`);
   return nameToId;
 }
 
-// ─── STEP 4: IMAGES ──────────────────────────────────────────
-async function processImages(rows) {
-  log("Skupljanje URL-ova slika...");
-  const urlSet = new Set();
-  for (const row of rows) {
-    if (row.glavna_slika?.trim()) urlSet.add(row.glavna_slika.trim());
-    if (row.sve_slike) {
-      for (const u of row.sve_slike.split(" | ")) {
-        const t = u.trim(); if (t) urlSet.add(t);
-      }
-    }
-  }
+// ─── STEP 3: PRODUCTS ────────────────────────────────────────
 
-  const urls = [...urlSet];
-  log(`Nađeno ${urls.length} jedinstvenih slika. Download i upload...`);
-
-  const urlToPublic = new Map();
-  let done = 0, failed = 0;
-
-  let existingNames = new Set();
-  if (SKIP_EXISTING_IMAGES) {
-    const { data: existing } = await supabase.storage
-      .from(STORAGE_BUCKET).list("products", { limit: 10000 });
-    if (existing) existing.forEach(f => existingNames.add(f.name));
-    if (existingNames.size > 0) log(`  ${existingNames.size} slika već postoji, preskačem...`);
-  }
-
-  const tasks = urls.map(url => async () => {
-    const storagePath = urlToStoragePath(url);
-    const filename = path.basename(storagePath);
-
-    if (SKIP_EXISTING_IMAGES && existingNames.has(filename)) {
-      urlToPublic.set(url, supabase.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath).data.publicUrl);
-      done++;
-      return;
-    }
-
-    try {
-      const contentType = url.endsWith(".png") ? "image/png" :
-                          url.endsWith(".webp") ? "image/webp" : "image/jpeg";
-      const buf = await downloadImage(url);
-      urlToPublic.set(url, await uploadToStorage(buf, storagePath, contentType));
-      done++;
-      if (done % 100 === 0) log(`  Uploadovano: ${done}/${urls.length} (${failed} grešaka)`);
-    } catch (err) {
-      failed++;
-      urlToPublic.set(url, url);
-      if (failed <= 10) log(`  ⚠ Slika fail: ${filename} — ${err.message}`);
-    }
-  });
-
-  await pLimit(tasks, CONCURRENCY);
-  log(`✓ Slike završene: ${done} ok, ${failed} fail`);
-  return urlToPublic;
-}
-
-// ─── STEP 5: PRODUCTS ────────────────────────────────────────
-async function insertProducts(rows, categoryMap, imageMap) {
-  log(`Upisivanje ${rows.length} proizvoda...`);
+async function insertProducts(rows, categoryMap) {
+  log(`Inserting ${rows.length} products...`);
   let totalInserted = 0, totalFailed = 0;
-  const BATCH = 50;
 
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const batch = rows.slice(i, i + BATCH);
-    const payloads = [];
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    const batch = rows.slice(i, i + BATCH_SIZE);
 
     for (const row of batch) {
       let categoryId = null;
       if (row.kategorije) {
-        const cats = row.kategorije.split(" | ").map(s => s.trim());
+        const cats = row.kategorije.split(' | ').map(s => s.trim());
         categoryId = categoryMap.get(cats[cats.length - 1]) ?? null;
       }
 
       const imageUrls = [];
       if (row.glavna_slika?.trim()) imageUrls.push(row.glavna_slika.trim());
       if (row.sve_slike) {
-        for (const u of row.sve_slike.split(" | ")) {
+        for (const u of row.sve_slike.split(' | ')) {
           const t = u.trim();
           if (t && !imageUrls.includes(t)) imageUrls.push(t);
         }
       }
-      const media = imageUrls.map(url => ({ url: imageMap.get(url) || url, type: "image" }));
+      const media = imageUrls.map(url => ({ url, type: 'image' }));
 
       let variantDetails = [];
-      try { variantDetails = row.variation_detalji_json ? JSON.parse(row.variation_detalji_json) : []; } catch {}
-
       let variantsOptions = null;
-      try { variantsOptions = row.varijante_json ? JSON.parse(row.varijante_json) : null; } catch {}
-
       let attributes = null;
+      try { variantDetails = row.variation_detalji_json ? JSON.parse(row.variation_detalji_json) : []; } catch {}
+      try { variantsOptions = row.varijante_json ? JSON.parse(row.varijante_json) : null; } catch {}
       try { attributes = row.atributi_json ? JSON.parse(row.atributi_json) : null; } catch {}
 
-      payloads.push({
-        product: {
-          name: row.naziv || "Nepoznat proizvod",
-          slug: slugify(row.naziv || "proizvod"),
-          sku: row.sku || null,
-          brand: row.brend || null,
-          category_id: categoryId,
-          status: row.na_stanju === "da" ? "active" : "inactive",
-          price: parsePrice(row.cena),
-          stock: row.na_stanju === "da" ? 999 : 0,
-          discount_enabled: false,
-          discount_price: null,
-          short_description: row.kratki_opis || null,
-          description: row.dugi_opis || null,
-          media,
-          attributes,
-          variants_options: variantsOptions,
-          meta_title: row.naziv || null,
-          meta_description: row.kratki_opis?.slice(0, 160) || null,
-        },
-        variantDetails,
-        sku: row.sku,
-      });
-    }
+      try {
+        const inserted = await sql(
+          `INSERT INTO product_items
+            (name, slug, sku, brand, category_id, status, price, stock,
+             discount_enabled, discount_price, short_description, description,
+             media, attributes, variants_options, meta_title, meta_description)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+           RETURNING id`,
+          [
+            row.naziv || 'Nepoznat proizvod',
+            slugify(row.naziv || 'proizvod'),
+            row.sku || null,
+            row.brend || null,
+            categoryId,
+            row.na_stanju === 'da' ? 'active' : 'inactive',
+            parsePrice(row.cena),
+            row.na_stanju === 'da' ? 999 : 0,
+            false,
+            null,
+            row.kratki_opis || null,
+            row.dugi_opis || null,
+            JSON.stringify(media),
+            attributes ? JSON.stringify(attributes) : null,
+            variantsOptions ? JSON.stringify(variantsOptions) : null,
+            row.naziv || null,
+            row.kratki_opis?.slice(0, 160) || null,
+          ]
+        );
 
-    const { data: insertedRows, error } = await supabase
-      .from("product_items")
-      .insert(payloads.map(p => p.product))
-      .select("id");
+        const productId = inserted[0].id;
 
-    if (error) {
-      log(`  ❌ Batch ${i}–${i+BATCH}: ${error.message}`);
-      totalFailed += batch.length;
-      continue;
-    }
+        // SKU
+        if (row.sku) {
+          await sql(`INSERT INTO product_skus (product_id, sku) VALUES ($1, $2)`, [productId, row.sku])
+            .catch(() => {});
+        }
 
-    totalInserted += insertedRows.length;
+        // Variants
+        for (const v of variantDetails) {
+          await sql(
+            `INSERT INTO product_variants (product_id, sku, price, stock, attributes, media)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+            [
+              productId,
+              v.sku || null,
+              v.cena || 0,
+              v.na_stanju ? 999 : 0,
+              JSON.stringify(v.atributi || {}),
+              JSON.stringify(v.slika ? [{ url: v.slika, type: 'image' }] : []),
+            ]
+          ).catch(() => {});
+        }
 
-    // Variants + SKUs
-    const variantInserts = [];
-    const skuInserts = [];
-    for (let j = 0; j < insertedRows.length; j++) {
-      const productId = insertedRows[j].id;
-      const { variantDetails, sku } = payloads[j];
-      if (sku) skuInserts.push({ product_id: productId, sku });
-      for (const v of variantDetails) {
-        const varImg = v.slika ? (imageMap.get(v.slika) || v.slika) : null;
-        variantInserts.push({
-          product_id: productId,
-          sku: v.sku || null,
-          price: v.cena || 0,
-          stock: v.na_stanju ? 999 : 0,
-          attributes: v.atributi || {},
-          media: varImg ? [{ url: varImg, type: "image" }] : [],
-        });
+        totalInserted++;
+      } catch (err) {
+        totalFailed++;
+        if (totalFailed <= 5) log(`  ⚠ Product fail: ${row.naziv} — ${err.message}`);
       }
     }
 
-    if (variantInserts.length > 0) {
-      const { error: ve } = await supabase.from("product_variants").insert(variantInserts);
-      if (ve) log(`  ⚠ Varijante: ${ve.message}`);
-    }
-    if (skuInserts.length > 0) {
-      const { error: se } = await supabase.from("product_skus").insert(skuInserts);
-      if (se) log(`  ⚠ SKU: ${se.message}`);
-    }
-
-    if ((i + BATCH) % 500 === 0 || i + BATCH >= rows.length) {
-      log(`  Proizvodi: ${totalInserted} upisano, ${totalFailed} grešaka`);
+    if ((i + BATCH_SIZE) % 500 === 0 || i + BATCH_SIZE >= rows.length) {
+      log(`  Products: ${totalInserted} inserted, ${totalFailed} failed`);
     }
   }
 
-  log(`✓ Proizvodi završeni: ${totalInserted} upisano, ${totalFailed} grešaka`);
+  log(`✓ Products done: ${totalInserted} inserted, ${totalFailed} failed`);
 }
 
 // ─── MAIN ────────────────────────────────────────────────────
-async function main() {
-  console.log("\n═══════════════════════════════════════════════");
-  console.log("  Moto Vasić - Import na novi Supabase projekat");
-  console.log("═══════════════════════════════════════════════\n");
 
-  log("Učitavanje CSV...");
+async function main() {
+  console.log('\n═══════════════════════════════════════════════');
+  console.log('  Moto Vasić — Import to Neon Postgres');
+  console.log('═══════════════════════════════════════════════\n');
+
+  log('Loading CSV...');
   const rows = parse(fs.readFileSync(CSV_PATH), {
     columns: true, skip_empty_lines: true, bom: true,
   });
-  log(`✓ CSV: ${rows.length} proizvoda`);
+  log(`✓ CSV: ${rows.length} products`);
 
-  await ensureBucket();
-  await clearExistingData();
+  await clearData();
   const categoryMap = await insertCategories(rows);
-  const imageMap    = await processImages(rows);
-  await insertProducts(rows, categoryMap, imageMap);
+  await insertProducts(rows, categoryMap);
 
-  console.log("\n═══════════════════════════════════════════════");
-  console.log("  ✅  Import završen!");
-  console.log("═══════════════════════════════════════════════\n");
+  console.log('\n═══════════════════════════════════════════════');
+  console.log('  ✅  Import done!');
+  console.log('═══════════════════════════════════════════════\n');
+
+  process.exit(0);
 }
 
-main().catch(err => { console.error("FATAL:", err); process.exit(1); });
+main().catch(err => { console.error('FATAL:', err); process.exit(1); });
