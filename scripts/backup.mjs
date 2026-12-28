@@ -25,8 +25,18 @@ if (!KEY || !outDir) {
 const headers = { apikey: KEY, ...(KEY.startsWith("eyJ") ? { Authorization: `Bearer ${KEY}` } : {}) };
 const failures = [];
 
+// Network errors and 5xx are retried: every request here only reads.
 async function api(route, init = {}) {
-  const res = await fetch(URL_BASE + route, { ...init, headers: { ...headers, ...init.headers } });
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await fetch(URL_BASE + route, { ...init, headers: { ...headers, ...init.headers } });
+      if (res.status < 500 || attempt === 8) break;
+    } catch (err) {
+      if (attempt === 8) throw err;
+    }
+    await new Promise((done) => setTimeout(done, attempt * 3000));
+  }
   if (!res.ok) throw new Error(`${route} -> HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
   return res;
 }
